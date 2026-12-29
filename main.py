@@ -1,24 +1,56 @@
 
 import os
-import secrets
 from pathlib import Path
+from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Form
 from fastapi.responses import HTMLResponse, JSONResponse
+from pymongo import MongoClient
+from pymongo.errors import DuplicateKeyError
+from pwdlib import PasswordHash
 
 # Load environment variables
 load_dotenv()
 
-# Create FastAPI application
-app = FastAPI()
-
 # Find project directory
 BASE_DIR = Path(__file__).resolve().parent
 
-# Read login credentials
-DEMO_USERNAME = os.getenv("DEMO_USERNAME")
-DEMO_PASSWORD = os.getenv("DEMO_PASSWORD")
+# Read MongoDB configuration
+MONGODB_URI = os.getenv("MONGODB_URI")
+MONGODB_DATABASE = os.getenv("MONGODB_DATABASE", "login_app")
+
+if not MONGODB_URI:
+    raise RuntimeError("MONGODB_URI is not configured")
+
+# Create MongoDB client
+client = MongoClient(
+    MONGODB_URI,
+    serverSelectionTimeoutMS=5000
+)
+
+# Select database and collection
+db = client[MONGODB_DATABASE]
+users_collection = db["users"]
+
+# Password hashing
+password_hash = PasswordHash.recommended()
+
+
+# Verify MongoDB during application startup
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    client.admin.command("ping")
+    users_collection.create_index("username", unique=True)
+    print("MongoDB connection successful")
+
+    yield
+
+    client.close()
+
+
+# Create FastAPI application
+app = FastAPI(lifespan=lifespan)
 
 
 # Homepage route
@@ -28,45 +60,74 @@ def login_page():
     return html_file.read_text(encoding="utf-8")
 
 
+# Database health check
+@app.get("/db-health")
+def database_health():
+    try:
+        client.admin.command("ping")
+        return {"database": "connected"}
+    except Exception:
+        return JSONResponse(
+            status_code=503,
+            content={"database": "unavailable"}
+        )
+
+
+# User registration
+@app.post("/register")
+def register(
+    username: str = Form(...),
+    password: str = Form(...)
+):
+    if not username.strip() or not password:
+        return JSONResponse(
+            status_code=400,
+            content={"message": "Username and password are required"}
+        )
+
+    if len(password) < 8:
+        return JSONResponse(
+            status_code=400,
+            content={"message": "Password must contain at least 8 characters"}
+        )
+
+    hashed_password = password_hash.hash(password)
+
+    try:
+        users_collection.insert_one({
+            "username": username.strip(),
+            "password_hash": hashed_password
+        })
+
+        return {"message": "Registration successful"}
+
+    except DuplicateKeyError:
+        return JSONResponse(
+            status_code=409,
+            content={"message": "Username already exists"}
+        )
+
+
 # Login route
 @app.post("/login")
 def login(
     username: str = Form(...),
     password: str = Form(...)
 ):
-    try:
-        print("DEBUG: Login endpoint reached")
-        print("DEBUG: Username received:", username)
-        print("DEBUG: Username configured:", DEMO_USERNAME)
-        print("DEBUG: Password configured:", bool(DEMO_PASSWORD))
+    user = users_collection.find_one({
+        "username": username.strip()
+    })
 
-        if not DEMO_USERNAME or not DEMO_PASSWORD:
-            return JSONResponse(
-                status_code=500,
-                content={"message": "Login configuration is missing"}
-            )
-
-        username_valid = secrets.compare_digest(
-            username, DEMO_USERNAME
-        )
-
-        password_valid = secrets.compare_digest(
-            password, DEMO_PASSWORD
-        )
-
-        if username_valid and password_valid:
-            return {"message": "Login successful!"}
-
+    if user is None:
         return JSONResponse(
             status_code=401,
             content={"message": "Invalid username or password"}
         )
 
-    except Exception:
-        import traceback
-        traceback.print_exc()
-
+    if not password_hash.verify(password, user["password_hash"]):
         return JSONResponse(
-            status_code=500,
-            content={"message": "Internal server error"}
+            status_code=401,
+            content={"message": "Invalid username or password"}
         )
+
+    return {"message": "Login successful!"}
